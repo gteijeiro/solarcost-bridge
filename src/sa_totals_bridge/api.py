@@ -8,6 +8,7 @@ from threading import Thread
 from urllib.parse import parse_qs, quote, urlsplit
 
 from .store import StateStore
+from . import __version__
 
 
 SWAGGER_UI_CSS = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css"
@@ -22,7 +23,6 @@ class JsonApiHandler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         path = parts.path
         query = parse_qs(parts.query)
-        snapshot = self.store.snapshot()
 
         if path == "/":
             self._json(
@@ -49,7 +49,7 @@ class JsonApiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            service = snapshot["service"]
+            service = self.store.service_status()
             status = "ok" if service.get("connected") else "degraded"
             self._json(
                 {
@@ -62,6 +62,7 @@ class JsonApiHandler(BaseHTTPRequestHandler):
             )
             return
 
+        snapshot = self.store.snapshot()
         if path == "/state":
             self._json(
                 {
@@ -232,10 +233,10 @@ def build_openapi_spec() -> dict:
         "openapi": "3.0.3",
         "info": {
             "title": "Solar Assistant Totals Bridge API",
-            "version": "0.2.0",
+            "version": __version__,
             "description": (
                 "API local que publica el estado capturado desde SolarAssistant Totales "
-                "a traves de Phoenix LiveView, con series temporales expuestas por separado."
+                "a traves de la API REST, con series temporales expuestas por separado."
             ),
         },
         "servers": [{"url": "/"}],
@@ -456,6 +457,7 @@ def build_openapi_spec() -> dict:
                         "solar_pv_wh": {"type": "number", "nullable": True},
                         "load_kwh": {"type": "number", "nullable": True},
                         "grid_kwh": {"type": "number", "nullable": True},
+                        "partial": {"type": "boolean", "description": "Cobertura incompleta de la captura REST"},
                         "solar_pv_kwh": {"type": "number", "nullable": True},
                     },
                 },

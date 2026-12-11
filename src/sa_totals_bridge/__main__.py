@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import sys
 
 from .api import start_api_server
-from .client import LiveViewTotalsCollector
+from .metrics import collect
 from .config import AppConfig
 from .install import run_init
 from .store import StateStore
@@ -36,9 +35,8 @@ def main() -> None:
     api_server = start_api_server(config.bind_host, config.bind_port, store, logger.getChild("api"))
     logger.info("api listening on http://%s:%s", config.bind_host, config.bind_port)
 
-    collector = LiveViewTotalsCollector(config, store, logger.getChild("collector"))
     try:
-        asyncio.run(collector.run_forever())
+        collect(config, store, logger.getChild("collector"))
     except KeyboardInterrupt:
         logger.info("shutting down")
     finally:

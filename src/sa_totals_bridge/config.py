@@ -25,14 +25,19 @@ class AppConfig:
     daily_history_periods: int
     monthly_history_periods: int
     user_agent: str
+    timezone: str | None = None
+    reset_period: str = "weekly"
 
     @classmethod
     def from_args(cls, argv: list[str] | None = None) -> "AppConfig":
         parser = argparse.ArgumentParser(
-            description="Collect SolarAssistant Totals LiveView data and publish it over HTTP."
+            description="Collect SolarAssistant REST energy counters and publish totals over HTTP."
         )
         parser.add_argument("--base-url", default=os.getenv("SA_BASE_URL"))
         parser.add_argument("--password", default=os.getenv("SA_PASSWORD"))
+        parser.add_argument("--timezone", default=os.getenv("SA_TIMEZONE"), help="Device IANA time zone")
+        parser.add_argument("--reset-period", choices=("daily", "weekly", "monthly"),
+                            default=os.getenv("SA_RESET_PERIOD", "weekly"))
         parser.add_argument("--bind-host", default=os.getenv("SA_BIND_HOST", "0.0.0.0"))
         parser.add_argument("--bind-port", type=int, default=int(os.getenv("SA_BIND_PORT", "8765")))
         parser.add_argument(
@@ -80,6 +85,8 @@ class AppConfig:
             parser.error("missing --base-url or SA_BASE_URL")
         if not args.password:
             parser.error("missing --password or SA_PASSWORD")
+        if args.reset_period not in ("daily", "weekly", "monthly"):
+            parser.error("invalid SA_RESET_PERIOD")
 
         return cls(
             base_url=args.base_url.rstrip("/"),
@@ -95,4 +102,6 @@ class AppConfig:
             daily_history_periods=max(args.daily_history_periods, 0),
             monthly_history_periods=max(args.monthly_history_periods, 0),
             user_agent=args.user_agent,
+            timezone=args.timezone,
+            reset_period=args.reset_period,
         )

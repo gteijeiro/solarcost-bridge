@@ -4,14 +4,108 @@ import copy
 import json
 import sqlite3
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .metrics import REQUIRED, increments
+
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+ROW_KEYS = {"grid": "grid_used_kwh", "load": "load_kwh", "solar_pv": "solar_pv_kwh",
+            "grid_exported": "grid_exported_kwh", "battery_charged": "battery_charged_kwh",
+            "battery_discharged": "battery_discharged_kwh"}
+
+
+def overlay_metrics(snapshot, days):
+    """Overlay post-cutover increments on a read-only copy of the legacy windows."""
+    for kind in ("daily", "monthly"):
+        dataset = snapshot[kind]
+        periods = dataset["periods"]
+        points_by_day = {}
+        rows_by_day = {}
+        for period in periods.values():
+            dates = []
+            for point in period["points"]:
+                stamp = point["iso"][:10]
+                points_by_day.setdefault(stamp, []).append(point)
+                dates.append(stamp)
+            if kind == "monthly":
+                # LiveView monthly rows correspond to calendar months; chart points are weekly.
+                window = period.get("window") or {}
+                end = (window.get("ended_at") or "")[:7]
+                if len(end) == 7:
+                    month = date.fromisoformat(end + "-01")
+                    dates = []
+                    for _ in period["rows"]:
+                        dates.append(month.isoformat())
+                        month = (month - timedelta(days=1)).replace(day=1)
+            else:
+                dates.sort(reverse=True)
+            if len(dates) == len(period["rows"]):
+                for stamp, row in zip(dates, period["rows"]):
+                    rows_by_day.setdefault(stamp, []).append(row)
+
+        def period_for(day, midnight):
+            group = day.isoformat()[:7 if kind == "daily" else 4]
+            key = "rest-" + group
+            if key not in periods:
+                periods[key] = {"period_key": key, "points": [], "rows": [],
+                                "window": {"period_key": key, "started_at": midnight,
+                                           "ended_at": midnight, "point_count": 0}}
+            entry = periods[key]
+            entry["window"]["ended_at"] = midnight
+            entry["updated_at"] = dataset["updated_at"]
+            dataset["current_period_key"] = key
+            return entry
+
+        dataset["updated_at"] = snapshot["service"].get("last_message_at") or dataset["updated_at"]
+        for key, midnight, raw, partial in days:
+            day = date.fromisoformat(key)
+            delta = json.loads(raw)
+            bucket = day if kind == "daily" else day - timedelta(days=day.weekday())
+            point_key = bucket.isoformat()
+            if point_key not in points_by_day:
+                tz = snapshot["service"].get("gateway_timezone")
+                try:
+                    zone = ZoneInfo(tz) if tz else None
+                except (ValueError, KeyError):
+                    zone = None
+                dt = datetime.combine(bucket, datetime.min.time(), zone or datetime.fromisoformat(midnight).tzinfo)
+                point = {"iso": dt.isoformat(), "timestamp": int(dt.timestamp())}
+                entry = period_for(bucket, dt.isoformat())
+                entry["points"].append(point)
+                entry["window"]["point_count"] = len(entry["points"])
+                points_by_day[point_key] = [point]
+            for point in points_by_day[point_key]:
+                for metric in REQUIRED:
+                    wh = metric + "_wh"
+                    kwh = metric + "_kwh"
+                    if not delta.get(metric) and point.get(kwh) is not None and point.get(wh) is not None:
+                        continue
+                    base = point.get(kwh)
+                    if base is None:
+                        base = (point.get(wh) or 0) / 1000
+                    point[kwh] = round(base + delta.get(metric, 0), 6)
+                    point[wh] = round((point.get(wh) if point.get(wh) is not None else base * 1000)
+                                      + delta.get(metric, 0) * 1000, 6)
+                point["partial"] = bool(partial or point.get("partial"))
+            row_key = key if kind == "daily" else day.replace(day=1).isoformat()
+            if row_key not in rows_by_day:
+                entry = period_for(day, midnight)
+                row = {"label": key if kind == "daily" else key[:7]}
+                entry["rows"].insert(0, row)
+                rows_by_day[row_key] = [row]
+            for row in rows_by_day[row_key]:
+                for metric, field in ROW_KEYS.items():
+                    row.setdefault(field, None)
+                    if metric in delta:
+                        row[field] = round((row[field] or 0) + delta[metric], 6)
+                row["partial"] = bool(partial or row.get("partial"))
 
 
 def parse_float(value: object) -> float | None:
@@ -45,6 +139,15 @@ class StateStore:
         )
         self._conn.commit()
         self._state = self._load_or_default()
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS metrics_checkpoint (
+                id INTEGER PRIMARY KEY CHECK (id = 1), observed TEXT NOT NULL, counters TEXT NOT NULL,
+                reset_period TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS metrics_days (
+                day TEXT PRIMARY KEY, midnight TEXT NOT NULL, increments TEXT NOT NULL, partial INTEGER NOT NULL
+            );
+        """)
 
     def _default_state(self) -> dict:
         now = utc_now()
@@ -83,8 +186,8 @@ class StateStore:
             return self._default_state()
         try:
             data = json.loads(row[0])
-        except json.JSONDecodeError:
-            return self._default_state()
+        except json.JSONDecodeError as exc:
+            raise ValueError("Invalid historical snapshot in SQLite") from exc
 
         default = self._default_state()
         default["service"].update(data.get("service", {}))
@@ -207,7 +310,37 @@ class StateStore:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return copy.deepcopy(self._state)
+            snapshot = copy.deepcopy(self._state)
+            rows = self._conn.execute("SELECT day, midnight, increments, partial FROM metrics_days ORDER BY day").fetchall()
+        if rows:
+            overlay_metrics(snapshot, rows)
+        return snapshot
+
+    def service_status(self) -> dict:
+        with self._lock:
+            return self._state["service"].copy()
+
+    def set_metrics_status(self, **values) -> None:
+        with self._lock:
+            self._state["service"].update(values, updated_at=utc_now())
+
+    def record_counters(self, now, values, reset_period, gap_seconds):
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT observed, counters, reset_period FROM metrics_checkpoint").fetchone()
+            previous = None
+            if row and row[2] == reset_period:
+                previous = datetime.fromisoformat(row[0]), json.loads(row[1])
+            for day, delta, partial in increments(previous, now, values, reset_period, gap_seconds):
+                key = day.isoformat()
+                saved = self._conn.execute("SELECT increments, partial FROM metrics_days WHERE day=?", (key,)).fetchone()
+                totals = json.loads(saved[0]) if saved else {}
+                for metric, value in delta.items():
+                    totals[metric] = round(totals.get(metric, 0) + value, 9)
+                midnight = datetime.combine(day, datetime.min.time(), now.tzinfo).isoformat()
+                self._conn.execute("INSERT OR REPLACE INTO metrics_days VALUES (?, ?, ?, ?)",
+                                   (key, midnight, json.dumps(totals), bool(partial or (saved and saved[1]))))
+            self._conn.execute("INSERT OR REPLACE INTO metrics_checkpoint VALUES (1, ?, ?, ?)",
+                               (now.isoformat(), json.dumps(values), reset_period))
 
     def current_period_key(self, period: str) -> str | None:
         if period not in {"daily", "monthly"}:

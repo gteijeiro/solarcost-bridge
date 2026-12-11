@@ -35,6 +35,7 @@ class BridgeInstallConfig:
     service_user: str | None
     service_group: str | None
     enable_now: bool
+    reset_period: str = "weekly"
 
 
 def run_init(argv: list[str] | None = None) -> int:
@@ -73,11 +74,12 @@ def prompt_install_config() -> BridgeInstallConfig:
     bind_port = prompt_int("Puerto para publicar la API", 8765)
     log_level = prompt_text("Nivel de log", "INFO").upper()
     reconnect_delay = prompt_float("Segundos de reintento", 5.0)
-    heartbeat_interval = prompt_float("Segundos de heartbeat", 30.0)
-    refresh_interval = prompt_float("Segundos entre resincronizaciones forzadas", 10.0)
+    heartbeat_interval = 30.0
+    refresh_interval = prompt_float("Segundos entre consultas a la API oficial", 10.0)
+    reset_period = prompt_choice("Reinicio de totales del dispositivo", choices=("daily", "weekly", "monthly"), default="weekly")
     connect_timeout = prompt_float("Timeout de conexion", 10.0)
-    daily_history_periods = prompt_int("Cantidad de periodos diarios historicos", 12)
-    monthly_history_periods = prompt_int("Cantidad de periodos mensuales historicos", 5)
+    daily_history_periods = 12
+    monthly_history_periods = 5
     user_agent = prompt_text("User-Agent HTTP", "solarcost-bridge/0.1")
     env_path = Path(prompt_text("Archivo de entorno", str(default_env_path))).expanduser()
     db_path = Path(prompt_text("Ruta de la base SQLite", str(default_db_path))).expanduser()
@@ -129,6 +131,7 @@ def prompt_install_config() -> BridgeInstallConfig:
         service_user=service_user,
         service_group=service_group,
         enable_now=enable_now,
+        reset_period=reset_period,
     )
 
 
@@ -166,6 +169,7 @@ def build_env_file(install_config: BridgeInstallConfig) -> str:
         env_line("SA_RECONNECT_DELAY", str(install_config.reconnect_delay)),
         env_line("SA_HEARTBEAT_INTERVAL", str(install_config.heartbeat_interval)),
         env_line("SA_REFRESH_INTERVAL", str(install_config.refresh_interval)),
+        env_line("SA_RESET_PERIOD", install_config.reset_period),
         env_line("SA_CONNECT_TIMEOUT", str(install_config.connect_timeout)),
         env_line("SA_DAILY_HISTORY_PERIODS", str(install_config.daily_history_periods)),
         env_line("SA_MONTHLY_HISTORY_PERIODS", str(install_config.monthly_history_periods)),

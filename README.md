@@ -3,7 +3,7 @@
 Bridge en Python para:
 
 - autenticarse contra SolarAssistant,
-- conectarse al websocket de Phoenix LiveView de la solapa `Totales`,
+- consultar los contadores en kWh de la API oficial `GET /api/v1/metrics`,
 - mantener un estado actualizado y persistido,
 - publicar ese estado por HTTP para que otra aplicacion lo consulte.
 
@@ -108,6 +108,14 @@ La API queda por defecto en `http://127.0.0.1:8765`.
 
 ## Actualizacion
 
+Desde 0.4.0 la captura usa la API REST del dispositivo. Conserva el archivo
+`SA_DB_PATH`: el snapshot historico permanece intacto y las nuevas lecturas se
+guardan en tablas separadas de la misma SQLite. Para actualizar una instalacion
+existente no ejecutes `init` otra vez. Antes del reinicio, configura en el .env
+`SA_RESET_PERIOD` con el mismo valor que el dispositivo (`monthly`, `weekly` o
+`daily`; predeterminado: `weekly`). El dia se calcula en `SA_TIMEZONE` (nombre
+IANA), o en la zona del snapshot anterior o del sistema, en ese orden.
+
 ```bash
 cd /opt/solarcost/bridge
 source .venv/bin/activate
@@ -115,8 +123,9 @@ python -m pip install --upgrade solarcost-bridge
 sudo systemctl restart solarcost-bridge.service
 ```
 
-- El collector hace una busqueda hacia atras con `prev-daily` y `prev-monthly`, y luego vuelve al periodo actual con `next-daily` y `next-monthly`.
-- Por defecto intenta traer `12` periodos diarios anteriores y `5` periodos mensuales anteriores.
+- La primera lectura fija una referencia. Los incrementos posteriores se suman al valor ya capturado del dia; el checkpoint y los incrementos se guardan juntos. El intervalo predeterminado es de 10 segundos (`SA_REFRESH_INTERVAL`).
+- El bridge usa muestras desde la actualizacion en adelante. El primer dia y las coberturas incompletas llevan `partial: true`. Los dias enteros sin muestras quedan ausentes. Un corte que atraviesa medianoche no se reparte entre dias; un intervalo normal entre dos lecturas alrededor de medianoche se prorratea por segundos. En el reinicio programado se toma el contador del nuevo ciclo desde cero. No se estiman kWh a partir de potencia.
+- Se conservan las rutas HTTP existentes y las unidades de cada campo. Como en el historico anterior, `/totals/monthly/points` agrupa por semana y `/totals/monthly` contiene filas mensuales. Las opciones antiguas de backfill y heartbeat se aceptan para compatibilidad.
 - Swagger UI esta en `/docs` y carga assets desde CDN.
 
 ## Build y publicacion
